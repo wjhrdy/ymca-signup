@@ -27,6 +27,66 @@ const LOCATION_ADDRESSES = {
   'YMCA at Meadowmont': '301 Old Barn Lane, Chapel Hill, NC 27517',
 };
 
+// Keep the feed on the same location-scoped schedule path as Browse/Preview.
+async function fetchCalendarOccurrences(sessionCookie) {
+  const db = require('../database');
+  const classService = require('./classService');
+  const logger = require('../logger');
+  const { maybeAutoRefreshTrackedClass } = require('./trackedClassAutoRefreshService');
+  const now = Date.now();
+  const startDate = new Date(now).toISOString();
+  const trackedClasses = await db.getAllTrackedClasses();
+  const allOccurrences = [];
+  if (trackedClasses.length) {
+    // Include configured locations plus tracked locations outside those preferences.
+    const locationIds = new Set([undefined, ...trackedClasses.map(cls => cls.location_id).filter(Boolean)]);
+    for (const locationId of locationIds) {
+      allOccurrences.push(...await classService.fetchClasses(sessionCookie, {
+        startDate,
+        endDate: null, // All published future dates, without a rolling cutoff.
+        locationId,
+        allPages: true,
+        verifyBookings: false
+      }));
+    }
+  }
+
+  const matchedById = new Map();
+  for (const tracked of trackedClasses) {
+    const { matches } = await maybeAutoRefreshTrackedClass(tracked, allOccurrences, {
+      source: 'calendar feed'
+    });
+    for (const cls of matches) matchedById.set(String(cls.id), cls);
+  }
+
+  try {
+    const response = await classService.getMyBookings(sessionCookie, { startDate });
+    for (const booking of response?.data || []) {
+      if (!booking.is_joined && !booking.is_waited) continue;
+      const cls = classService.normalizeBookingOccurrence(booking);
+      // Bookings are authoritative, including when the schedule has the same ID.
+      matchedById.set(String(cls.id), { ...matchedById.get(String(cls.id)), ...cls });
+    }
+  } catch (error) {
+    logger.warn('Failed to fetch bookings for calendar, continuing with tracked matches only:', error.message);
+  }
+
+  const logs = await db.getSignupLogs(1000);
+  const cancelledIds = new Set(logs.filter(log => log.status === 'cancelled').map(log => String(log.occurrence_id)));
+  const skippedIds = new Set((await db.getSkippedOccurrences()).map(row => String(row.occurrence_id)));
+  const clubConfig = await classService.getClubConfiguration(sessionCookie);
+  return Array.from(matchedById.values())
+    .filter(cls => new Date(cls.startTime).getTime() > now)
+    .map(cls => ({
+      ...cls,
+      cancelWindowMinutes: classService.effectiveCancelWindowMinutes(
+        cls.appointmentCancelTimeHours, cls.appointmentCancelTimeMinutes, clubConfig
+      ),
+      isCancelled: cancelledIds.has(String(cls.id)) && !cls.isJoined && !cls.isWaited,
+      isSkipped: skippedIds.has(String(cls.id)) && !cls.isJoined && !cls.isWaited
+    }));
+}
+
 // Each occurrence carries `cancelWindowMinutes`: the effective (non-refundable)
 // late-cancel window, precomputed server-side from the Fisikal rule + the club's
 // late-cancel flag (server/services/classService.js#effectiveCancelWindowMinutes).
@@ -196,4 +256,4 @@ function generateCalendar(occurrences, appUrl, now = new Date()) {
   return calendar.toString();
 }
 
-module.exports = { generateCalendar };
+module.exports = { generateCalendar, fetchCalendarOccurrences };

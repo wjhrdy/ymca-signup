@@ -452,7 +452,7 @@ async function fetchClasses(sessionCookie, filters = {}) {
         filter: [
           { by: 'status', with: ['Rescheduled', 'Scheduled', 'Reminded', 'Completed', 'Requested', 'Counted', 'Verified'] },
           { by: 'since', with: filters.startDate || today.toISOString() },
-          { by: 'till', with: filters.endDate || nextWeek.toISOString() }
+          ...(filters.endDate === null ? [] : [{ by: 'till', with: filters.endDate || nextWeek.toISOString() }])
         ]
       };
 
@@ -494,21 +494,22 @@ async function fetchClasses(sessionCookie, filters = {}) {
     };
 
     const fetchOccurrences = async (filterObj) => {
-      const jsonParam = encodeURIComponent(JSON.stringify(filterObj));
-      const url = `${API_BASE_URL}/schedule/occurrences?all_service_categories=true&json=${jsonParam}`;
       const csrfToken = await getCSRFToken(sessionCookie);
       const headers = buildApiHeaders(sessionCookie, csrfToken);
-
-      logger.debug('Fetching classes...');
-      logger.debug('URL:', url);
-      logger.debug('Cookie:', sessionCookie.substring(0, 50) + '...');
-
-      const response = await axios.get(url, { headers });
-
-      logger.debug('Response status:', response.status);
-      logger.debug('Response data keys:', Object.keys(response.data || {}));
-
-      const occurrences = response.data?.data || response.data?.occurrences || [];
+      const occurrences = [];
+      let offset = 0;
+      do {
+        const pageFilter = filters.allPages
+          ? { ...filterObj, limit: { start: offset, count: 500 } }
+          : filterObj;
+        const jsonParam = encodeURIComponent(JSON.stringify(pageFilter));
+        const url = `${API_BASE_URL}/schedule/occurrences?all_service_categories=true&json=${jsonParam}`;
+        const response = await axios.get(url, { headers });
+        const page = response.data?.data || response.data?.occurrences || [];
+        occurrences.push(...page);
+        if (!filters.allPages || page.length < 500) break;
+        offset += page.length;
+      } while (true);
       logger.debug('Occurrences count:', occurrences.length);
       return occurrences;
     };

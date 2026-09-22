@@ -254,7 +254,7 @@ function Settings() {
             <h3 className="text-lg font-semibold text-gray-900">Calendar Subscription</h3>
           </div>
           <p className="text-sm text-gray-500 mt-1">
-            Subscribe to your booked classes in any calendar app
+            Subscribe to all published upcoming classes you track, plus your booked and waitlisted classes. Tracked classes appear before you book them.
           </p>
         </div>
         <div className="p-6 space-y-4">

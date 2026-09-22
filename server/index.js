@@ -147,88 +147,10 @@ async function startServer() {
       // Serve from cache if fresh
       const now = Date.now();
       if (!calendarCache || (now - calendarCache.generatedAt) > CALENDAR_CACHE_TTL) {
-        // Refresh: fetch tracked classes and all occurrences
-        const trackedClasses = await db.getAllTrackedClasses();
-
-        const startDate = new Date().toISOString().split('T')[0];
-        const endDate = new Date(now + 30 * 24 * 60 * 60 * 1000).toISOString().split('T')[0];
-        const allOccurrences = await classService.fetchClasses(sessionCookie, {
-          startDate,
-          endDate,
-          skipLocationFilter: true,
-          verifyBookings: false
-        });
-
-        // Match each tracked class to occurrences, dedup by occurrence id
-        const matchedById = new Map();
-        for (const tracked of trackedClasses) {
-          const matches = classService.matchTrackedClassToOccurrences(tracked, allOccurrences);
-          for (const cls of matches) {
-            if (!matchedById.has(cls.id)) {
-              matchedById.set(cls.id, cls);
-            }
-          }
-        }
-
-        // Also fetch booked/waitlisted classes from the bookings API
-        // The schedule API sometimes omits classes that the bookings API returns
-        try {
-          const bookingsResponse = await classService.getMyBookings(sessionCookie, {
-            startDate: new Date().toISOString()
-          });
-          const rawBookings = bookingsResponse?.data || [];
-          for (const b of rawBookings) {
-            if (!b.is_joined && !b.is_waited) continue;
-            const id = b.id;
-            if (!matchedById.has(id)) {
-              matchedById.set(id, {
-                id,
-                serviceName: b.service_title,
-                startTime: b.occurs_at,
-                duration: b.duration_in_minutes || 60,
-                locationName: b.location_name,
-                subLocationName: b.sub_location_name || null,
-                trainerName: b.trainer_name,
-                isJoined: b.is_joined,
-                isWaited: b.is_waited,
-                positionOnWaitingList: b.position_on_waiting_list,
-                appointmentCancelTimeHours: b.appointment_cancel_time_in_hours,
-                appointmentCancelTimeMinutes: b.appointment_cancel_time_in_minutes,
-              });
-              logger.debug(`Added booked class from bookings API: ${b.service_title} (${id})`);
-            }
-          }
-        } catch (bookingsError) {
-          logger.warn('Failed to fetch bookings for calendar, continuing with tracked matches only:', bookingsError.message);
-        }
-
-        // Detect cancelled occurrences from signup logs
-        const logs = await db.getSignupLogs(1000);
-        const cancelledIds = new Set(
-          logs.filter(l => l.status === 'cancelled').map(l => String(l.occurrence_id))
-        );
-
-        // Occurrences the member preemptively skipped from the calendar feed.
-        const skippedIds = new Set(
-          (await db.getSkippedOccurrences()).map(s => String(s.occurrence_id))
-        );
-
-        // Effective (non-refundable) late-cancel window per occurrence, so the
-        // feed can emit a "cancel by" reminder only where late cancel applies.
-        const calendarClubConfig = await classService.getClubConfiguration(sessionCookie);
-        const occurrences = Array.from(matchedById.values()).map(cls => ({
-          ...cls,
-          cancelWindowMinutes: classService.effectiveCancelWindowMinutes(
-            cls.appointmentCancelTimeHours,
-            cls.appointmentCancelTimeMinutes,
-            calendarClubConfig
-          ),
-          isCancelled: cancelledIds.has(String(cls.id)) && !cls.isJoined && !cls.isWaited,
-          isSkipped: skippedIds.has(String(cls.id)) && !cls.isJoined && !cls.isWaited
-        }));
+        const occurrences = await calendarService.fetchCalendarOccurrences(sessionCookie);
 
         calendarCache = { occurrences, generatedAt: now };
-        logger.debug(`Calendar cache refreshed: ${occurrences.length} occurrences from ${trackedClasses.length} tracked classes`);
+        logger.debug(`Calendar cache refreshed: ${occurrences.length} occurrences for calendar subscription`);
       }
 
       const appUrl = `${req.protocol}://${req.get('host')}`;
@@ -620,6 +542,7 @@ app.post('/api/tracked-classes', requireAuth, async (req, res) => {
       signupHoursBefore: signupHoursBefore || config.scheduler.defaultSignupHoursBefore || 46
     });
     
+    calendarCache = null;
     logger.info('Successfully added tracked class with ID:', id);
     res.json({ success: true, id });
   } catch (error) {
@@ -646,6 +569,7 @@ app.delete('/api/tracked-classes/:id', requireAuth, async (req, res) => {
   try {
     const { id } = req.params;
     await db.deleteTrackedClass(id);
+    calendarCache = null;
     res.json({ success: true });
   } catch (error) {
     logger.error('Delete tracked class error:', error);

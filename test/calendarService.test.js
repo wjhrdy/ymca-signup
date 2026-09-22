@@ -178,3 +178,70 @@ test('skipped class is relabeled [Skipped], transparent, and offers an unskip li
   // (?unskip=11 legitimately contains the substring skip=11, so anchor on ?skip=).
   assert.ok(!ics.includes('?skip=11'));
 });
+
+const Module = require('node:module');
+const { fetchCalendarOccurrences, generateCalendar } = require('../server/services/calendarService');
+
+for (const bookingsFail of [false, true]) {
+  test(`calendar includes unbooked future tracked classes when bookings ${bookingsFail ? 'fail' : 'succeed'}`, async () => {
+    const future = new Date(Date.now() + 90 * 86400000).toISOString();
+    const occurrence = { id: 1, serviceId: 254, serviceName: 'Dance', startTime: future, isJoined: false };
+    const tracked = { id: 17, service_id: 254, location_id: '42', auto_signup: 0 };
+    const fetches = [];
+    const originalLoad = Module._load;
+    Module._load = function(request, parent, isMain) {
+      if (parent?.filename.endsWith('/calendarService.js')) {
+        if (request === '../database') return {
+          getAllTrackedClasses: async () => [tracked, tracked],
+          getSignupLogs: async () => [{ occurrence_id: '2', status: 'cancelled' }],
+          getSkippedOccurrences: async () => [{ occurrence_id: '2' }]
+        };
+        if (request === '../logger') return { warn() {} };
+        if (request === './trackedClassAutoRefreshService') return {
+          maybeAutoRefreshTrackedClass: async (_tracked, classes) => ({
+            matches: classes.filter(cls => cls.serviceId === 254)
+          })
+        };
+        if (request === './classService') return {
+          getClubConfiguration: async () => ({}),
+          effectiveCancelWindowMinutes: () => 120,
+          fetchClasses: async (_session, filters) => {
+            fetches.push(filters);
+            return [occurrence, { ...occurrence, id: 2 },
+              { ...occurrence, id: 3, startTime: '2020-01-01T00:00:00Z' },
+              { ...occurrence, id: 4, serviceId: 999 }];
+          },
+          getMyBookings: async () => {
+            if (bookingsFail) throw new Error('Unavailable');
+            return { data: [{ ...occurrence, id: '2', is_joined: true },
+              { ...occurrence, id: 5, is_waited: true }] };
+          },
+          normalizeBookingOccurrence: b => ({ ...b, isJoined: !!b.is_joined, isWaited: !!b.is_waited })
+        };
+      }
+      return originalLoad.call(this, request, parent, isMain);
+    };
+    let occurrences;
+    try {
+      occurrences = await fetchCalendarOccurrences('session');
+    } finally {
+      Module._load = originalLoad;
+    }
+    assert.deepEqual(fetches.map(f => f.locationId), [undefined, '42']);
+    assert.ok(fetches.every(f => f.endDate === null && f.allPages && !f.skipLocationFilter));
+    assert.deepEqual(occurrences.map(cls => String(cls.id)), bookingsFail ? ['1', '2'] : ['1', '2', '5']);
+    const ics = generateCalendar(occurrences, 'https://example.com').replace(/\r\n[ \t]/g, '');
+    assert.match(ics, /SUMMARY:Dance/);
+    assert.match(ics, /STATUS:TENTATIVE/);
+    assert.match(ics, /Book now: https:\/\/example.com\/\?book=1/);
+    assert.equal((ics.match(/UID:ymca-2@ymca-signup/g) || []).length, 1);
+    assert.equal(occurrences[1].isSkipped, bookingsFail);
+    if (!bookingsFail) {
+      assert.match(ics, /SUMMARY:\[Booked\] Dance/);
+      assert.match(ics, /SUMMARY:\[Waitlist\] Dance/);
+      assert.equal(occurrences[1].isCancelled, false);
+      assert.equal(occurrences[1].isSkipped, false);
+      assert.match(ics, /UID:ymca-2-cancel-deadline@ymca-signup/);
+    }
+  });
+}

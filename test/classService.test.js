@@ -619,3 +619,32 @@ test('extractBootstrapConfig pulls club settings out of the SPA bootstrap script
   assert.equal(classService.extractBootstrapConfig('<html>no bootstrap here</html>'), null);
   assert.equal(classService.extractBootstrapConfig(null), null);
 });
+
+test('fetchClasses can retrieve every future page without a date cutoff', async () => {
+  const filters = [];
+  const raw = (id, readonly = false) => ({
+    id, service_id: 254, service_title: 'Dance', location_id: 42,
+    occurs_at: '2030-03-09T22:15:00Z', status: 'Scheduled', is_readonly: readonly
+  });
+  const classService = loadClassService({
+    axiosMock: { get: async url => {
+      if (url === 'https://ymca-triangle.fisikal.com') {
+        return { data: '<meta name="csrf-token" content="csrf-token">' };
+      }
+      const filter = JSON.parse(new URL(url).searchParams.get('json'));
+      filters.push(filter);
+      return { data: { data: filter.limit.start === 0
+        ? Array.from({ length: 500 }, (_, i) => raw(i, true)) : [raw(501)] } };
+    } },
+    loggerMock: createLoggerMock(),
+    configMock: { getConfig: () => ({ preferredLocations: ['42'] }) },
+    dbMock: {}
+  });
+  const classes = await classService.fetchClasses('session', {
+    startDate: '2026-09-22T12:00:00Z', endDate: null, allPages: true, verifyBookings: false
+  });
+  assert.deepEqual(filters.map(filter => filter.limit.start), [0, 500]);
+  assert.ok(filters.every(filter => !filter.filter.some(item => item.by === 'till')));
+  assert.ok(filters.every(filter => filter.filter.some(item => item.by === 'location_id')));
+  assert.deepEqual(classes.map(cls => cls.id), [501]);
+});
