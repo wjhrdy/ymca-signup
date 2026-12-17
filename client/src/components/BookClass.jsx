@@ -17,7 +17,9 @@ function BookClass({ occurrenceId, onDone }) {
   const fetchClassDetails = async () => {
     setLoading(true);
     try {
-      const response = await api.get(`/api/class/${occurrenceId}`);
+      const response = await api.get(`/api/class/${occurrenceId}`, {
+        params: { fresh: '1' }
+      });
       setClassData(response.data);
     } catch (error) {
       console.error('Failed to fetch class details:', error);

@@ -14,7 +14,11 @@ let cachedCsrfFingerprint = null;
 let cachedClubConfig = null;
 let cachedClubConfigFingerprint = null;
 let cachedClubConfigAt = 0;
+let cachedUserProfile = null;
+let cachedUserProfileFingerprint = null;
+let cachedUserProfileAt = 0;
 const CLUB_CONFIG_TTL_MS = 60 * 60 * 1000; // refresh club settings at most hourly
+const USER_PROFILE_TTL_MS = 60 * 60 * 1000; // refresh user profile at most hourly
 const WEB_USER_AGENT = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36';
 
 function fingerprintSessionCookie(sessionCookie) {
@@ -33,6 +37,9 @@ function invalidateCachedSessionState() {
   cachedClubConfig = null;
   cachedClubConfigFingerprint = null;
   cachedClubConfigAt = 0;
+  cachedUserProfile = null;
+  cachedUserProfileFingerprint = null;
+  cachedUserProfileAt = 0;
 }
 
 function getErrorPayload(error) {
@@ -108,6 +115,43 @@ async function withCsrfRefreshRetry(sessionCookie, action, requestFn) {
   }
 }
 
+async function fetchLandingPageMetadata(sessionCookie) {
+  if (!sessionCookie) {
+    return { csrfToken: null, clubConfig: null };
+  }
+
+  const sessionFingerprint = fingerprintSessionCookie(sessionCookie);
+  const response = await axios.get(YMCA_URL, {
+    headers: {
+      'Cookie': sessionCookie,
+      'User-Agent': WEB_USER_AGENT
+    }
+  });
+
+  const html = typeof response.data === 'string' ? response.data : '';
+  const csrfMatch = html.match(/<meta name="csrf-token" content="([^"]+)"/);
+  const csrfToken = csrfMatch ? csrfMatch[1] : null;
+  if (csrfToken) {
+    cachedCsrfToken = csrfToken;
+    cachedCsrfFingerprint = sessionFingerprint;
+  }
+
+  let clubConfig = null;
+  const bootstrap = extractBootstrapConfig(html);
+  if (bootstrap) {
+    clubConfig = normalizeClubConfig(bootstrap);
+    cachedClubConfig = clubConfig;
+    cachedClubConfigFingerprint = sessionFingerprint;
+    cachedClubConfigAt = Date.now();
+    logger.info(
+      `Club config: enable_late_cancelling=${clubConfig.enableLateCancelling}, ` +
+      `appointment_billing_time=${clubConfig.appointmentBillingTimeHours}h`
+    );
+  }
+
+  return { csrfToken, clubConfig };
+}
+
 async function getCSRFToken(sessionCookie, options = {}) {
   const { forceRefresh = false } = options;
   const sessionFingerprint = fingerprintSessionCookie(sessionCookie);
@@ -124,20 +168,8 @@ async function getCSRFToken(sessionCookie, options = {}) {
   cachedCsrfFingerprint = sessionFingerprint;
 
   try {
-    const response = await axios.get(YMCA_URL, {
-      headers: {
-        'Cookie': sessionCookie,
-        'User-Agent': WEB_USER_AGENT
-      }
-    });
-    
-    const csrfMatch = response.data.match(/<meta name="csrf-token" content="([^"]+)"/);
-    if (csrfMatch) {
-      cachedCsrfToken = csrfMatch[1];
-      cachedCsrfFingerprint = sessionFingerprint;
-      return cachedCsrfToken;
-    }
-    return null;
+    const { csrfToken } = await fetchLandingPageMetadata(sessionCookie);
+    return csrfToken;
   } catch (error) {
     logger.warn('Could not fetch CSRF token:', error.message);
     return null;
@@ -228,27 +260,12 @@ async function getClubConfiguration(sessionCookie, { forceRefresh = false } = {}
   }
 
   try {
-    const response = await axios.get(YMCA_URL, {
-      headers: {
-        'Cookie': sessionCookie,
-        'User-Agent': WEB_USER_AGENT
-      }
-    });
-
-    const bootstrap = extractBootstrapConfig(response.data);
-    if (!bootstrap) {
+    const { clubConfig } = await fetchLandingPageMetadata(sessionCookie);
+    if (!clubConfig) {
       logger.warn('Could not locate club configuration bootstrap in landing page');
       return null;
     }
-
-    cachedClubConfig = normalizeClubConfig(bootstrap);
-    cachedClubConfigFingerprint = sessionFingerprint;
-    cachedClubConfigAt = Date.now();
-    logger.info(
-      `Club config: enable_late_cancelling=${cachedClubConfig.enableLateCancelling}, ` +
-      `appointment_billing_time=${cachedClubConfig.appointmentBillingTimeHours}h`
-    );
-    return cachedClubConfig;
+    return clubConfig;
   } catch (error) {
     logger.warn('Could not fetch club configuration:', error.message);
     return null;
@@ -293,6 +310,67 @@ async function getUserClientId(sessionCookie) {
   logger.warn('   Enrollment detection will be inaccurate without it');
   
   return null;
+}
+
+function enrichClassesWithBookingsList(classes, allBookings = [], appConfig = config.getConfig()) {
+  if (!classes || classes.length === 0) {
+    return classes;
+  }
+
+  const waitlistLimit = appConfig?.waitlistLimit ?? 5;
+  const now = new Date();
+  const enrolledOccurrenceIds = new Set(
+    allBookings.filter(b => b.is_joined).map(b => String(b.id))
+  );
+  const waitlistedOccurrenceIds = new Set(
+    allBookings.filter(b => b.is_waited).map(b => String(b.id))
+  );
+
+  logger.debug(`Found ${allBookings.length} bookings (${enrolledOccurrenceIds.size} enrolled, ${waitlistedOccurrenceIds.size} waitlisted)`);
+
+  classes.forEach(cls => {
+    const idKey = String(cls.id);
+    const actuallyEnrolled = enrolledOccurrenceIds.has(idKey);
+    const actuallyWaitlisted = waitlistedOccurrenceIds.has(idKey);
+
+    if (actuallyEnrolled !== cls.isJoined) {
+      logger.debug(`✓ Corrected enrollment for class ${cls.id} (${cls.serviceName}): was ${cls.isJoined}, now ${actuallyEnrolled}`);
+    }
+
+    if (actuallyWaitlisted !== cls.isWaited) {
+      logger.debug(`✓ Corrected waitlist status for class ${cls.id} (${cls.serviceName}): was ${cls.isWaited}, now ${actuallyWaitlisted}`);
+    }
+
+    cls.isJoined = actuallyEnrolled;
+    cls.isWaited = actuallyWaitlisted;
+
+    const classStartTime = new Date(cls.startTime);
+    const restrictHours = cls.restrictToBookInAdvanceHours || 0;
+    const bookingWindowOpen = restrictHours === 0 ||
+      (classStartTime.getTime() - now.getTime()) <= (restrictHours * 60 * 60 * 1000);
+
+    cls.canSignup = !cls.isJoined &&
+                   !cls.fullGroup &&
+                   bookingWindowOpen &&
+                   now < classStartTime &&
+                   (cls.status === 'Scheduled' || cls.status === 'Rescheduled');
+
+    const waitlistHasRoom = (cls.totalOnWaitingList || 0) < waitlistLimit;
+    cls.canJoinWaitlist = !cls.isJoined &&
+                         !cls.isWaited &&
+                         cls.fullGroup &&
+                         cls.waitingListEnabled &&
+                         waitlistHasRoom &&
+                         bookingWindowOpen &&
+                         now < classStartTime &&
+                         (cls.status === 'Scheduled' || cls.status === 'Rescheduled');
+  });
+
+  const joinedCount = classes.filter(c => c.isJoined).length;
+  const waitedCount = classes.filter(c => c.isWaited).length;
+  logger.debug(`Booking verification complete. Enrolled: ${joinedCount}, Waitlisted: ${waitedCount} out of ${classes.length} classes`);
+
+  return classes;
 }
 
 async function enrichClassesWithBookingStatus(sessionCookie, classes, clientId) {
@@ -376,60 +454,7 @@ async function enrichClassesWithBookingStatus(sessionCookie, classes, clientId) 
     });
     
     const allBookings = response.data?.data || [];
-
-    // Separate enrolled bookings (is_joined=true) from waitlisted bookings (is_waited=true)
-    const enrolledOccurrenceIds = new Set(
-      allBookings.filter(b => b.is_joined).map(b => b.id)
-    );
-    const waitlistedOccurrenceIds = new Set(
-      allBookings.filter(b => b.is_waited).map(b => b.id)
-    );
-
-    logger.debug(`Found ${allBookings.length} bookings (${enrolledOccurrenceIds.size} enrolled, ${waitlistedOccurrenceIds.size} waitlisted)`);
-
-    classes.forEach(cls => {
-      const actuallyEnrolled = enrolledOccurrenceIds.has(cls.id);
-      const actuallyWaitlisted = waitlistedOccurrenceIds.has(cls.id);
-
-      if (actuallyEnrolled !== cls.isJoined) {
-        logger.debug(`✓ Corrected enrollment for class ${cls.id} (${cls.serviceName}): was ${cls.isJoined}, now ${actuallyEnrolled}`);
-      }
-
-      if (actuallyWaitlisted !== cls.isWaited) {
-        logger.debug(`✓ Corrected waitlist status for class ${cls.id} (${cls.serviceName}): was ${cls.isWaited}, now ${actuallyWaitlisted}`);
-      }
-
-      cls.isJoined = actuallyEnrolled;
-      cls.isWaited = actuallyWaitlisted;
-
-      const classStartTime = new Date(cls.startTime);
-      const restrictHours = cls.restrictToBookInAdvanceHours || 0;
-      const bookingWindowOpen = restrictHours === 0 ||
-        (classStartTime.getTime() - now.getTime()) <= (restrictHours * 60 * 60 * 1000);
-
-      cls.canSignup = !cls.isJoined &&
-                     !cls.fullGroup &&
-                     bookingWindowOpen &&
-                     now < classStartTime &&
-                     (cls.status === 'Scheduled' || cls.status === 'Rescheduled');
-
-      // Check if waitlist has room (totalOnWaitingList < waitlistLimit)
-      const waitlistHasRoom = (cls.totalOnWaitingList || 0) < waitlistLimit;
-      cls.canJoinWaitlist = !cls.isJoined &&
-                           !cls.isWaited &&
-                           cls.fullGroup &&
-                           cls.waitingListEnabled &&
-                           waitlistHasRoom &&
-                           bookingWindowOpen &&
-                           now < classStartTime &&
-                           (cls.status === 'Scheduled' || cls.status === 'Rescheduled');
-    });
-
-    const joinedCount = classes.filter(c => c.isJoined).length;
-    const waitedCount = classes.filter(c => c.isWaited).length;
-    logger.debug(`Booking verification complete. Enrolled: ${joinedCount}, Waitlisted: ${waitedCount} out of ${classes.length} classes`);
-    
-    return classes;
+    return enrichClassesWithBookingsList(classes, allBookings, appConfig);
   } catch (error) {
     logger.error('Failed to fetch enrolled classes:', error.message);
     logger.warn('Falling back to is_joined flags from initial query');
@@ -1340,7 +1365,18 @@ async function autoBookClass(sessionCookie, profile, options = {}) {
   }
 }
 
-async function getUserProfile(sessionCookie) {
+async function getUserProfile(sessionCookie, { forceRefresh = false } = {}) {
+  const sessionFingerprint = fingerprintSessionCookie(sessionCookie);
+
+  if (
+    !forceRefresh &&
+    cachedUserProfile &&
+    cachedUserProfileFingerprint === sessionFingerprint &&
+    (Date.now() - cachedUserProfileAt) < USER_PROFILE_TTL_MS
+  ) {
+    return cachedUserProfile;
+  }
+
   try {
     const response = await axios.get(`${API_BASE_URL}/users/clients/linked?include_self=true&json=${encodeURIComponent(JSON.stringify({ limit: { start: 0, count: 10 } }))}`, {
       headers: {
@@ -1361,13 +1397,17 @@ async function getUserProfile(sessionCookie) {
       const firstName = nameParts[0] || 'User';
       const lastName = nameParts.slice(1).join(' ') || '';
       
-      return {
+      const profile = {
         id: user.id,
         firstName,
         lastName,
         email: user.description || '',
         imageUrl: user.image_url || null
       };
+      cachedUserProfile = profile;
+      cachedUserProfileFingerprint = sessionFingerprint;
+      cachedUserProfileAt = Date.now();
+      return profile;
     }
     
     return null;
@@ -1684,8 +1724,78 @@ function effectiveCancelWindowMinutes(hours, minutes, clubConfig) {
   return billingHours * 60;
 }
 
+function normalizeOccurrenceForClient(occurrence, options = {}) {
+  const { isSkipped = false, now = new Date(), appConfig = config.getConfig() } = options;
+  const startTime = occurrence.startTime ?? occurrence.occurs_at ?? occurrence.start_time ?? null;
+  const duration = occurrence.duration ?? occurrence.duration_in_minutes ?? 0;
+  const restrictHours = occurrence.restrictToBookInAdvanceHours ?? occurrence.restrict_to_book_in_advance_time_in_hours ?? 0;
+  const isJoined = Boolean(occurrence.isJoined ?? occurrence.is_joined);
+  const isWaited = Boolean(occurrence.isWaited ?? occurrence.is_waited);
+  const fullGroup = Boolean(occurrence.fullGroup ?? occurrence.full_group);
+  const waitingListEnabled = Boolean(occurrence.waitingListEnabled ?? occurrence.waiting_list_enabled);
+  const totalOnWaitingList = occurrence.totalOnWaitingList ?? occurrence.total_on_waiting_list ?? 0;
+  const status = occurrence.status ?? 'Scheduled';
+
+  const spotsTotal = occurrence.spotsTotal ?? occurrence.service_group_size ?? 0;
+  const spotsAvailable = occurrence.spotsAvailable !== undefined
+    ? occurrence.spotsAvailable
+    : Math.max(0, spotsTotal - (occurrence.attended_clients_count || 0));
+
+  const classStartTime = startTime ? new Date(startTime) : null;
+  const hasFutureStart = Boolean(classStartTime && !Number.isNaN(classStartTime.getTime()) && now < classStartTime);
+  const bookingWindowOpen = Boolean(
+    hasFutureStart &&
+    (restrictHours === 0 || (classStartTime.getTime() - now.getTime()) <= (restrictHours * 60 * 60 * 1000))
+  );
+  const bookableStatus = status === 'Scheduled' || status === 'Rescheduled';
+
+  const canSignup = !isJoined &&
+    !fullGroup &&
+    bookingWindowOpen &&
+    hasFutureStart &&
+    bookableStatus;
+
+  const waitlistLimit = appConfig?.waitlistLimit ?? 5;
+  const waitlistHasRoom = totalOnWaitingList < waitlistLimit;
+  const canJoinWaitlist = !isJoined &&
+    !isWaited &&
+    fullGroup &&
+    waitingListEnabled &&
+    waitlistHasRoom &&
+    bookingWindowOpen &&
+    hasFutureStart &&
+    bookableStatus;
+
+  return {
+    id: occurrence.id,
+    serviceId: occurrence.serviceId ?? occurrence.service_id ?? occurrence.service?.id ?? null,
+    serviceName: occurrence.serviceName ?? occurrence.service_title ?? occurrence.service?.name ?? 'Tracked Class',
+    trainerId: occurrence.trainerId ?? occurrence.trainer_id ?? occurrence.trainer?.id ?? null,
+    trainerName: occurrence.trainerName ?? occurrence.trainer_name ?? occurrence.trainer?.name ?? null,
+    locationId: occurrence.locationId ?? occurrence.location_id ?? occurrence.location?.id ?? null,
+    locationName: occurrence.locationName ?? occurrence.location_name ?? occurrence.location?.name ?? null,
+    startTime,
+    duration,
+    spotsAvailable,
+    spotsTotal,
+    status,
+    isJoined,
+    isWaited,
+    fullGroup,
+    waitingListEnabled,
+    positionOnWaitingList: occurrence.positionOnWaitingList ?? occurrence.position_on_waiting_list ?? null,
+    totalOnWaitingList,
+    canSignup,
+    canJoinWaitlist,
+    isSkipped: Boolean(isSkipped),
+    lock_version: occurrence.lock_version,
+    restrictToBookInAdvanceHours: restrictHours
+  };
+}
+
 module.exports = {
   fetchClasses,
+  enrichClassesWithBookingsList,
   enrichClassesWithBookingStatus,
   getUserClientId,
   getUserProfile,
@@ -1710,6 +1820,7 @@ module.exports = {
   buildTrackedMatchDiagnostics,
   planTrackedClassAutoRefresh,
   normalizeBookingOccurrence,
+  normalizeOccurrenceForClient,
   fingerprintSessionCookie,
   invalidateCachedSessionState
 };

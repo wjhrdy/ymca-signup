@@ -15,6 +15,7 @@ const userAuthService = require('./services/userAuthService');
 const calendarService = require('./services/calendarService');
 const { maybeAutoRefreshTrackedClass } = require('./services/trackedClassAutoRefreshService');
 const { createYmcaSessionManager } = require('./services/ymcaSessionService');
+const { lookupOccurrenceDetails } = require('./services/occurrenceLookupService');
 const { requireAuth } = require('./middleware/auth');
 
 const app = express();
@@ -24,7 +25,20 @@ const NODE_ENV = process.env.NODE_ENV || 'production';
 let SESSION_SECRET = null;
 let calendarToken = null;
 let calendarCache = null;    // { occurrences: [...], generatedAt: Date }
-const CALENDAR_CACHE_TTL = 5 * 60 * 1000; // 5 minutes
+const CALENDAR_CACHE_TTL = 30 * 60 * 1000; // 30 minutes
+
+const updateCalendarCacheSkipState = (occurrenceId, skipped) => {
+  if (!calendarCache || !Array.isArray(calendarCache.occurrences)) {
+    return;
+  }
+
+  const targetId = String(occurrenceId);
+  calendarCache.occurrences = calendarCache.occurrences.map((cls) => (
+    String(cls.id) === targetId
+      ? { ...cls, isSkipped: Boolean(skipped) && !cls.isJoined && !cls.isWaited }
+      : cls
+  ));
+};
 
 app.use(cors({
   origin: true,
@@ -333,35 +347,9 @@ async function startServer() {
 app.get('/api/tracked-classes', requireAuth, async (req, res) => {
   try {
     const trackedClasses = await db.getAllTrackedClasses();
-    
-    if (!sessionCookie) {
-      await ymcaSessionManager.ensureSession();
-    }
-    
-    const startDate = new Date();
-    const endDate = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000);
-    
-    const upcomingClasses = await classService.fetchClasses(sessionCookie, { 
-      startDate: startDate.toISOString().split('T')[0], 
-      endDate: endDate.toISOString().split('T')[0]
-    });
-    
-    const classesWithNextOccurrence = [];
-    for (const tracked of trackedClasses) {
-      const resolvedTracked = await maybeAutoRefreshTrackedClass(tracked, upcomingClasses, {
-        source: 'tracked classes list'
-      });
-
-      classesWithNextOccurrence.push({
-        ...resolvedTracked.tracked,
-        next_occurrence: resolvedTracked.matches.length > 0 ? resolvedTracked.matches[0].startTime : null
-      });
-    }
-    
-    res.json(classesWithNextOccurrence);
+    res.json(trackedClasses);
   } catch (error) {
     logger.error('Get tracked classes error:', error);
-    await maybeClearYmcaSession(error);
     res.status(500).json({ error: error.message });
   }
 });
@@ -394,7 +382,10 @@ app.post('/api/tracked-classes/preview', requireAuth, async (req, res) => {
     
     logger.debug(`Preview fetch: using browse-style month feed with configured location filters; service ${serviceId} matching stays local`);
     
-    const classes = await classService.fetchClasses(sessionCookie, fetchParams);
+    const classes = await classService.fetchClasses(sessionCookie, {
+      ...fetchParams,
+      verifyBookings: false
+    });
     
     logger.debug(`Preview fetch: Retrieved ${classes.length} classes from broad schedule feed`);
     
@@ -407,6 +398,18 @@ app.post('/api/tracked-classes/preview', requireAuth, async (req, res) => {
         startTime: classes[0].startTime,
         isJoined: classes[0].isJoined
       });
+    }
+
+    let bookingsData = null;
+    try {
+      const bookingsResponse = await classService.getMyBookings(sessionCookie, {
+        startDate: startDate.toISOString(),
+        endDate: endDate.toISOString()
+      });
+      bookingsData = bookingsResponse?.data || [];
+      classService.enrichClassesWithBookingsList(classes, bookingsData, appConfig.getConfig());
+    } catch (bookingsError) {
+      logger.warn('Preview: Failed to fetch bookings, continuing without booked-match diagnostics:', bookingsError.message);
     }
 
     const currentTrackedClass = trackedClassId ? await db.getTrackedClass(trackedClassId) : null;
@@ -448,19 +451,13 @@ app.post('/api/tracked-classes/preview', requireAuth, async (req, res) => {
 
     // Diagnostic only: detect exact booked matches that the schedule API omitted after enrollment.
     let exactBookedMatches = 0;
-    try {
-      const bookingsResponse = await classService.getMyBookings(sessionCookie, {
-        startDate: startDate.toISOString(),
-        endDate: endDate.toISOString()
-      });
-      const bookedOccurrences = (bookingsResponse?.data || [])
+    if (Array.isArray(bookingsData)) {
+      const bookedOccurrences = bookingsData
         .filter(booking => String(booking.service_id) === String(resolvedTracked.service_id))
         .map(booking => classService.normalizeBookingOccurrence(booking, appConfig.getConfig()));
       const exactBookedOccurrences = classService.matchTrackedClassToOccurrences(resolvedTracked, bookedOccurrences);
       exactBookedMatches = exactBookedOccurrences.length;
       logger.debug(`Preview diagnostics: Found ${exactBookedMatches} exact booked matches excluded from preview`);
-    } catch (bookingsError) {
-      logger.warn('Preview diagnostics: Failed to fetch bookings, continuing without booked-match diagnostics:', bookingsError.message);
     }
     
     logger.debug(`Found ${matchingClasses.length} matching classes`);
@@ -543,6 +540,7 @@ app.post('/api/tracked-classes', requireAuth, async (req, res) => {
     });
     
     calendarCache = null;
+    schedulerService.notifyTrackedClassesChanged();
     logger.info('Successfully added tracked class with ID:', id);
     res.json({ success: true, id });
   } catch (error) {
@@ -552,12 +550,39 @@ app.post('/api/tracked-classes', requireAuth, async (req, res) => {
   }
 });
 
+app.put('/api/tracked-classes/reorder', requireAuth, async (req, res) => {
+  try {
+    const { orderedIds } = req.body || {};
+    if (
+      !Array.isArray(orderedIds) ||
+      orderedIds.length === 0 ||
+      orderedIds.some(id => !Number.isInteger(Number(id)) || Number(id) <= 0)
+    ) {
+      return res.status(400).json({ error: 'orderedIds must be a non-empty array of positive integers' });
+    }
+
+    const normalizedIds = orderedIds.map(id => Number(id));
+    if (new Set(normalizedIds).size !== normalizedIds.length) {
+      return res.status(400).json({ error: 'orderedIds must not contain duplicates' });
+    }
+
+    await db.reorderTrackedClasses(normalizedIds);
+    schedulerService.notifyTrackedClassesChanged();
+    const trackedClasses = await db.getAllTrackedClasses();
+    res.json({ success: true, trackedClasses });
+  } catch (error) {
+    logger.error('Reorder tracked classes error:', error);
+    res.status(500).json({ error: error.message });
+  }
+});
+
 app.put('/api/tracked-classes/:id', requireAuth, async (req, res) => {
   try {
     const { id } = req.params;
     const { autoSignup, signupHoursBefore } = req.body;
     
     await db.updateTrackedClass(id, { autoSignup, signupHoursBefore });
+    schedulerService.notifyTrackedClassesChanged();
     res.json({ success: true });
   } catch (error) {
     logger.error('Update tracked class error:', error);
@@ -570,6 +595,7 @@ app.delete('/api/tracked-classes/:id', requireAuth, async (req, res) => {
     const { id } = req.params;
     await db.deleteTrackedClass(id);
     calendarCache = null;
+    schedulerService.notifyTrackedClassesChanged();
     res.json({ success: true });
   } catch (error) {
     logger.error('Delete tracked class error:', error);
@@ -589,6 +615,7 @@ app.post('/api/signup/:occurrenceId', requireAuth, async (req, res) => {
     logger.info(`Signup request for occurrence ${occurrenceId}${lock_version !== undefined ? ` with lock_version: ${lock_version}` : ' (no lock_version provided)'}`);
 
     const result = await classService.signupForClass(sessionCookie, occurrenceId, lock_version);
+    calendarCache = null;
     res.json({ success: true, result });
   } catch (error) {
     logger.error('Signup error:', error);
@@ -611,6 +638,7 @@ app.post('/api/waitlist/:occurrenceId', requireAuth, async (req, res) => {
     logger.info(`Waitlist join request for occurrence ${occurrenceId}`);
 
     const result = await classService.joinWaitlist(sessionCookie, occurrenceId);
+    calendarCache = null;
     res.json({ success: true, result });
   } catch (error) {
     logger.error('Waitlist join error:', error);
@@ -690,6 +718,7 @@ app.delete('/api/bookings/:occurrenceId', requireAuth, async (req, res) => {
       errorMessage: 'User cancelled booking'
     });
     logger.info(`Logged cancellation for occurrence ${occurrenceId} to prevent re-booking`);
+    calendarCache = null;
 
     res.json({ success: true, result });
   } catch (error) {
@@ -722,6 +751,7 @@ app.delete('/api/bookings/:occurrenceId/late-cancel', requireAuth, async (req, r
       errorMessage: 'User late cancelled booking'
     });
     logger.info(`Logged late cancellation for occurrence ${occurrenceId} to prevent re-booking`);
+    calendarCache = null;
 
     res.json({ success: true, result });
   } catch (error) {
@@ -754,6 +784,7 @@ app.delete('/api/waitlist/:occurrenceId', requireAuth, async (req, res) => {
       errorMessage: 'User left waitlist'
     });
     logger.info(`Logged waitlist departure for occurrence ${occurrenceId} to prevent re-booking`);
+    calendarCache = null;
 
     res.json({ success: true, result });
   } catch (error) {
@@ -773,7 +804,8 @@ app.post('/api/skip/:occurrenceId', requireAuth, async (req, res) => {
     const { occurrenceId } = req.params;
     const { serviceName = null, classTime = null } = req.body || {};
     await db.addSkippedOccurrence({ occurrenceId, serviceName, classTime });
-    calendarCache = null; // force calendar feed to reflect the new state
+    updateCalendarCacheSkipState(occurrenceId, true);
+    schedulerService.notifyTrackedClassesChanged();
     logger.info(`Skipped auto-signup for occurrence ${occurrenceId}`);
     res.json({ success: true, occurrenceId: String(occurrenceId), skipped: true });
   } catch (error) {
@@ -787,7 +819,8 @@ app.delete('/api/skip/:occurrenceId', requireAuth, async (req, res) => {
   try {
     const { occurrenceId } = req.params;
     await db.removeSkippedOccurrence(occurrenceId);
-    calendarCache = null; // force calendar feed to reflect the new state
+    updateCalendarCacheSkipState(occurrenceId, false);
+    schedulerService.notifyTrackedClassesChanged();
     logger.info(`Unskipped (re-enabled auto-signup for) occurrence ${occurrenceId}`);
     res.json({ success: true, occurrenceId: String(occurrenceId), skipped: false });
   } catch (error) {
@@ -796,9 +829,9 @@ app.delete('/api/skip/:occurrenceId', requireAuth, async (req, res) => {
   }
 });
 
-app.get('/api/signup-logs', requireAuth, (req, res) => {
+app.get('/api/signup-logs', requireAuth, async (req, res) => {
   try {
-    const logs = db.getSignupLogs(50);
+    const logs = await db.getSignupLogs(50);
     res.json(logs);
   } catch (error) {
     logger.error('Get signup logs error:', error);
@@ -886,74 +919,30 @@ app.get('/api/calendar-token', requireAuth, (req, res) => {
 
   app.get('/api/class/:occurrenceId', requireAuth, async (req, res) => {
     try {
-      if (!sessionCookie) {
-        await ymcaSessionManager.ensureSession();
-      }
-
       const { occurrenceId } = req.params;
-      const details = await classService.getOccurrenceDetails(sessionCookie, occurrenceId);
+      const fresh = req.query.fresh === '1' || req.query.fresh === 'true';
 
-      if (!details || !details.occurrence) {
+      const result = await lookupOccurrenceDetails({
+        occurrenceId,
+        fresh,
+        ensureSession: () => ymcaSessionManager.ensureSession(),
+        getCalendarCache: () => calendarCache,
+        setCalendarCache: (nextCache) => {
+          calendarCache = nextCache;
+        },
+        calendarCacheTtlMs: CALENDAR_CACHE_TTL,
+        classService,
+        calendarService,
+        db,
+        appConfig: appConfig.getConfig(),
+        logger
+      });
+
+      if (!result) {
         return res.status(404).json({ error: 'Class not found' });
       }
 
-      const occurrence = details.occurrence;
-      const isSkipped = await db.isOccurrenceSkipped(occurrenceId);
-      const appConfig = require('./config').getConfig();
-      const now = new Date();
-      const startTime = occurrence.occurs_at || occurrence.start_time;
-      const classStartTime = new Date(startTime);
-      const duration = occurrence.duration_in_minutes || occurrence.duration || 0;
-      const restrictHours = occurrence.restrict_to_book_in_advance_time_in_hours || 0;
-      const bookingWindowOpen = restrictHours === 0 ||
-        (classStartTime.getTime() - now.getTime()) <= (restrictHours * 60 * 60 * 1000);
-
-      const spotsTotal = occurrence.service_group_size || 0;
-      const attendedCount = occurrence.attended_clients_count || 0;
-      const spotsAvailable = Math.max(0, spotsTotal - attendedCount);
-
-      const canSignup = !occurrence.is_joined &&
-                       !occurrence.full_group &&
-                       bookingWindowOpen &&
-                       now < classStartTime &&
-                       (occurrence.status === 'Scheduled' || occurrence.status === 'Rescheduled');
-
-      const waitlistLimit = appConfig.waitlistLimit ?? 5;
-      const waitlistHasRoom = (occurrence.total_on_waiting_list || 0) < waitlistLimit;
-      const canJoinWaitlist = !occurrence.is_joined &&
-                             !occurrence.is_waited &&
-                             occurrence.full_group &&
-                             occurrence.waiting_list_enabled &&
-                             waitlistHasRoom &&
-                             bookingWindowOpen &&
-                             now < classStartTime &&
-                             (occurrence.status === 'Scheduled' || occurrence.status === 'Rescheduled');
-
-      res.json({
-        id: occurrence.id,
-        serviceId: occurrence.service_id || occurrence.service?.id,
-        serviceName: occurrence.service_title || occurrence.service?.name,
-        trainerId: occurrence.trainer_id || occurrence.trainer?.id,
-        trainerName: occurrence.trainer_name || occurrence.trainer?.name,
-        locationId: occurrence.location_id || occurrence.location?.id,
-        locationName: occurrence.location_name || occurrence.location?.name,
-        startTime,
-        duration,
-        spotsAvailable,
-        spotsTotal,
-        status: occurrence.status,
-        isJoined: occurrence.is_joined,
-        isWaited: occurrence.is_waited,
-        fullGroup: occurrence.full_group,
-        waitingListEnabled: occurrence.waiting_list_enabled,
-        positionOnWaitingList: occurrence.position_on_waiting_list,
-        totalOnWaitingList: occurrence.total_on_waiting_list,
-        canSignup,
-        canJoinWaitlist,
-        isSkipped,
-        lock_version: occurrence.lock_version,
-        restrictToBookInAdvanceHours: restrictHours
-      });
+      res.json(result);
     } catch (error) {
       logger.error('Get class details error:', error);
       await maybeClearYmcaSession(error);
@@ -1074,14 +1063,18 @@ app.post('/api/auto-book/:profileId', requireAuth, async (req, res) => {
         logger.debug('Skipping scheduler: No YMCA credentials configured yet');
         return;
       }
-      
-      if (!sessionCookie) {
-        await ymcaSessionManager.ensureSession();
-      }
-      await schedulerService.checkAndSignup(sessionCookie);
+
+      await schedulerService.checkAndSignup(
+        () => ymcaSessionManager.ensureSession(),
+        {
+          onBookingChanged: () => {
+            calendarCache = null;
+          }
+        }
+      );
     } catch (error) {
       logger.error('Scheduler error:', error);
-      await ymcaSessionManager.clearSession();
+      await maybeClearYmcaSession(error);
     }
   });
 }

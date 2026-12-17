@@ -34,6 +34,7 @@ function createTables() {
         time_tolerance INTEGER DEFAULT 15,
         auto_signup BOOLEAN DEFAULT 0,
         signup_hours_before INTEGER DEFAULT 46,
+        priority INTEGER,
         created_at DATETIME DEFAULT CURRENT_TIMESTAMP
       )
     `);
@@ -76,41 +77,61 @@ function createTables() {
                     time_tolerance INTEGER DEFAULT 15,
                     auto_signup BOOLEAN DEFAULT 0,
                     signup_hours_before INTEGER DEFAULT 46,
+                    priority INTEGER,
                     created_at DATETIME DEFAULT CURRENT_TIMESTAMP
                   )
                 `);
                 
                 db.run(`
-                  INSERT INTO tracked_classes 
-                  SELECT * FROM tracked_classes_old
+                  INSERT INTO tracked_classes (
+                    id, service_id, service_name, trainer_id, trainer_name,
+                    location_id, location_name, day_of_week, start_time,
+                    match_trainer, match_exact_time, time_tolerance,
+                    auto_signup, signup_hours_before, priority, created_at
+                  )
+                  SELECT
+                    id, service_id, service_name, trainer_id, trainer_name,
+                    location_id, location_name, day_of_week, start_time,
+                    match_trainer, match_exact_time, time_tolerance,
+                    auto_signup, signup_hours_before, NULL, created_at
+                  FROM tracked_classes_old
                 `);
                 
                 db.run(`DROP TABLE tracked_classes_old`, () => {
+                  backfillTrackedClassPriorities();
                   logger.info('Migration complete: location_id is now nullable');
                 });
               });
             } else {
               // Add missing columns if needed
-              const requiredColumns = ['match_trainer', 'match_exact_time', 'time_tolerance', 'auto_signup', 'signup_hours_before'];
+              const requiredColumns = ['match_trainer', 'match_exact_time', 'time_tolerance', 'auto_signup', 'signup_hours_before', 'priority'];
               const missingColumns = requiredColumns.filter(col => !columnNames.includes(col));
               
               if (missingColumns.length > 0) {
                 logger.info('Missing columns detected, adding them:', missingColumns);
-                if (!columnNames.includes('match_trainer')) {
-                  db.run(`ALTER TABLE tracked_classes ADD COLUMN match_trainer BOOLEAN DEFAULT 1`);
-                }
-                if (!columnNames.includes('match_exact_time')) {
-                  db.run(`ALTER TABLE tracked_classes ADD COLUMN match_exact_time BOOLEAN DEFAULT 0`);
-                }
-                if (!columnNames.includes('time_tolerance')) {
-                  db.run(`ALTER TABLE tracked_classes ADD COLUMN time_tolerance INTEGER DEFAULT 15`);
-                }
-                if (!columnNames.includes('auto_signup')) {
-                  db.run(`ALTER TABLE tracked_classes ADD COLUMN auto_signup BOOLEAN DEFAULT 0`);
-                }
-                if (!columnNames.includes('signup_hours_before')) {
-                  db.run(`ALTER TABLE tracked_classes ADD COLUMN signup_hours_before INTEGER DEFAULT 46`);
-                }
+                db.serialize(() => {
+                  if (!columnNames.includes('match_trainer')) {
+                    db.run(`ALTER TABLE tracked_classes ADD COLUMN match_trainer BOOLEAN DEFAULT 1`);
+                  }
+                  if (!columnNames.includes('match_exact_time')) {
+                    db.run(`ALTER TABLE tracked_classes ADD COLUMN match_exact_time BOOLEAN DEFAULT 0`);
+                  }
+                  if (!columnNames.includes('time_tolerance')) {
+                    db.run(`ALTER TABLE tracked_classes ADD COLUMN time_tolerance INTEGER DEFAULT 15`);
+                  }
+                  if (!columnNames.includes('auto_signup')) {
+                    db.run(`ALTER TABLE tracked_classes ADD COLUMN auto_signup BOOLEAN DEFAULT 0`);
+                  }
+                  if (!columnNames.includes('signup_hours_before')) {
+                    db.run(`ALTER TABLE tracked_classes ADD COLUMN signup_hours_before INTEGER DEFAULT 46`);
+                  }
+                  if (!columnNames.includes('priority')) {
+                    db.run(`ALTER TABLE tracked_classes ADD COLUMN priority INTEGER`);
+                  }
+                  backfillTrackedClassPriorities();
+                });
+              } else {
+                backfillTrackedClassPriorities();
               }
             }
           }
@@ -233,9 +254,31 @@ function createTables() {
   });
 }
 
+function backfillTrackedClassPriorities() {
+  db.all(
+    'SELECT id, priority FROM tracked_classes ORDER BY COALESCE(priority, 2147483647) ASC, day_of_week, start_time, id ASC',
+    (err, rows) => {
+      if (err || !rows || rows.length === 0) return;
+      const hasNullPriority = rows.some(row => row.priority === null || row.priority === undefined);
+      if (!hasNullPriority) return;
+
+      let nextPriority = rows.reduce((max, row) => {
+        return row.priority !== null && row.priority !== undefined && row.priority > max ? row.priority : max;
+      }, 0);
+
+      for (const row of rows) {
+        if (row.priority === null || row.priority === undefined) {
+          nextPriority += 1;
+          db.run('UPDATE tracked_classes SET priority = ? WHERE id = ?', [nextPriority, row.id]);
+        }
+      }
+    }
+  );
+}
+
 function getAllTrackedClasses() {
   return new Promise((resolve, reject) => {
-    db.all('SELECT * FROM tracked_classes ORDER BY day_of_week, start_time', (err, rows) => {
+    db.all('SELECT * FROM tracked_classes ORDER BY COALESCE(priority, 2147483647) ASC, id ASC', (err, rows) => {
       if (err) reject(err);
       else resolve(rows);
     });
@@ -259,37 +302,105 @@ function addTrackedClass(classData) {
 
     logger.debug('Database addTrackedClass called with:', classData);
 
-    const stmt = db.prepare(`
-      INSERT INTO tracked_classes 
-      (service_id, service_name, trainer_id, trainer_name, location_id, location_name, day_of_week, start_time, match_trainer, match_exact_time, time_tolerance, auto_signup, signup_hours_before)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `);
+    const insertWithPriority = (priorityValue) => {
+      const stmt = db.prepare(`
+        INSERT INTO tracked_classes 
+        (service_id, service_name, trainer_id, trainer_name, location_id, location_name, day_of_week, start_time, match_trainer, match_exact_time, time_tolerance, auto_signup, signup_hours_before, priority)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `);
 
-    stmt.run(
-      classData.serviceId,
-      classData.serviceName,
-      classData.trainerId,
-      classData.trainerName,
-      classData.locationId,
-      classData.locationName,
-      classData.dayOfWeek,
-      classData.startTime,
-      classData.matchTrainer ? 1 : 0,
-      classData.matchExactTime ? 1 : 0,
-      classData.timeTolerance || 15,
-      classData.autoSignup ? 1 : 0,
-      classData.signupHoursBefore
-    , function(err) {
+      stmt.run(
+        classData.serviceId,
+        classData.serviceName,
+        classData.trainerId,
+        classData.trainerName,
+        classData.locationId,
+        classData.locationName,
+        classData.dayOfWeek,
+        classData.startTime,
+        classData.matchTrainer ? 1 : 0,
+        classData.matchExactTime ? 1 : 0,
+        classData.timeTolerance || 15,
+        classData.autoSignup ? 1 : 0,
+        classData.signupHoursBefore,
+        priorityValue
+      , function(err) {
+        if (err) {
+          logger.error('Database insert error:', err);
+          stmt.finalize();
+          reject(err);
+        } else {
+          const lastID = this.lastID;
+          logger.debug('Successfully inserted tracked class with ID:', lastID);
+          stmt.finalize();
+          resolve(lastID);
+        }
+      });
+    };
+
+    if (classData.priority !== undefined && classData.priority !== null) {
+      insertWithPriority(classData.priority);
+      return;
+    }
+
+    db.get('SELECT COALESCE(MAX(priority), 0) + 1 AS nextPriority FROM tracked_classes', (err, row) => {
       if (err) {
-        logger.error('Database insert error:', err);
-        stmt.finalize();
-        reject(err);
-      } else {
-        const lastID = this.lastID;
-        logger.debug('Successfully inserted tracked class with ID:', lastID);
-        stmt.finalize();
-        resolve(lastID);
+        logger.error('Database priority query error:', err);
+        return reject(err);
       }
+      insertWithPriority(row?.nextPriority ?? 1);
+    });
+  });
+}
+
+function reorderTrackedClasses(orderedIds) {
+  return new Promise((resolve, reject) => {
+    if (!db) {
+      return reject(new Error('Database not initialized'));
+    }
+
+    const normalizedIds = orderedIds.map(id => Number(id));
+    db.all('SELECT id FROM tracked_classes ORDER BY COALESCE(priority, 2147483647) ASC, id ASC', (err, rows) => {
+      if (err) return reject(err);
+
+      const seen = new Set(normalizedIds);
+      const remainingIds = (rows || [])
+        .map(r => Number(r.id))
+        .filter(id => !seen.has(id));
+      const finalOrder = [...normalizedIds, ...remainingIds];
+
+      db.serialize(() => {
+        db.run('BEGIN TRANSACTION', (beginErr) => {
+          if (beginErr) return reject(beginErr);
+
+          let failed = false;
+          const stmt = db.prepare('UPDATE tracked_classes SET priority = ? WHERE id = ?');
+
+          finalOrder.forEach((id, index) => {
+            stmt.run(index + 1, id, (runErr) => {
+              if (runErr && !failed) {
+                failed = true;
+                stmt.finalize(() => {
+                  db.run('ROLLBACK', () => reject(runErr));
+                });
+              }
+            });
+          });
+
+          stmt.finalize((finalizeErr) => {
+            if (failed) return;
+            if (finalizeErr) {
+              return db.run('ROLLBACK', () => reject(finalizeErr));
+            }
+            db.run('COMMIT', (commitErr) => {
+              if (commitErr) {
+                return db.run('ROLLBACK', () => reject(commitErr));
+              }
+              resolve();
+            });
+          });
+        });
+      });
     });
   });
 }
@@ -461,6 +572,19 @@ function isOccurrenceSkipped(occurrenceId) {
       (err, row) => {
         if (err) reject(err);
         else resolve(!!row);
+      }
+    );
+  });
+}
+
+function getSkippedOccurrence(occurrenceId) {
+  return new Promise((resolve, reject) => {
+    db.get(
+      'SELECT * FROM skipped_occurrences WHERE occurrence_id = ?',
+      [String(occurrenceId)],
+      (err, row) => {
+        if (err) reject(err);
+        else resolve(row || null);
       }
     );
   });
@@ -847,6 +971,7 @@ module.exports = {
   getTrackedClass,
   addTrackedClass,
   updateTrackedClass,
+  reorderTrackedClasses,
   deleteTrackedClass,
   addSignupLog,
   getSignupLogs,
@@ -854,6 +979,7 @@ module.exports = {
   removeSkippedOccurrence,
   getSkippedOccurrences,
   isOccurrenceSkipped,
+  getSkippedOccurrence,
   addClassProfile,
   getAllClassProfiles,
   getClassProfile,

@@ -1,7 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import api from '../api';
 import * as classActions from '../services/classActions';
-import { Calendar, Clock, MapPin, User, Trash2, Settings, RefreshCw, ToggleLeft, ToggleRight, Eye, BookOpen, X, UserX, ListOrdered, AlertTriangle } from 'lucide-react';
+import { Calendar, Clock, MapPin, User, Trash2, Settings, RefreshCw, ToggleLeft, ToggleRight, Eye, BookOpen, X, UserX, ListOrdered, AlertTriangle, GripVertical, ChevronUp, ChevronDown } from 'lucide-react';
 import toast from 'react-hot-toast';
 import { useConfirm } from './ConfirmDialog';
 import { isLateCancelRequired } from '../services/lateCancel';
@@ -17,6 +17,9 @@ function TrackedClasses() {
   const [previewDiagnostics, setPreviewDiagnostics] = useState(null);
   const [previewLoading, setPreviewLoading] = useState(false);
   const [bookingClass, setBookingClass] = useState(null);
+  const [draggedId, setDraggedId] = useState(null);
+  const [dragOverId, setDragOverId] = useState(null);
+  const [reordering, setReordering] = useState(false);
 
   useEffect(() => {
     fetchTrackedClasses();
@@ -248,6 +251,76 @@ function TrackedClasses() {
     }
   };
 
+  const reorderClasses = async (nextOrder) => {
+    const previousOrder = classes;
+    setClasses(nextOrder);
+    setReordering(true);
+    try {
+      const response = await api.put('/api/tracked-classes/reorder', {
+        orderedIds: nextOrder.map(c => c.id)
+      });
+      if (Array.isArray(response.data?.trackedClasses)) {
+        setClasses(response.data.trackedClasses);
+      }
+      toast.success('Priority order updated');
+    } catch (error) {
+      console.error('Failed to reorder tracked classes:', error);
+      setClasses(previousOrder);
+      toast.error('Failed to update priority order: ' + (error.response?.data?.error || error.message));
+    } finally {
+      setReordering(false);
+    }
+  };
+
+  const moveClass = (index, direction) => {
+    const targetIndex = index + direction;
+    if (targetIndex < 0 || targetIndex >= classes.length || reordering) {
+      return;
+    }
+    const nextOrder = [...classes];
+    const [moved] = nextOrder.splice(index, 1);
+    nextOrder.splice(targetIndex, 0, moved);
+    reorderClasses(nextOrder);
+  };
+
+  const handleDragStart = (e, id) => {
+    setDraggedId(id);
+    e.dataTransfer.effectAllowed = 'move';
+    e.dataTransfer.setData('text/plain', String(id));
+  };
+
+  const handleDragOver = (e, id) => {
+    e.preventDefault();
+    e.dataTransfer.dropEffect = 'move';
+    if (dragOverId !== id) {
+      setDragOverId(id);
+    }
+  };
+
+  const handleDrop = (e, targetId) => {
+    e.preventDefault();
+    const sourceId = draggedId ?? Number(e.dataTransfer.getData('text/plain'));
+    setDraggedId(null);
+    setDragOverId(null);
+    if (!sourceId || sourceId === targetId || reordering) {
+      return;
+    }
+    const fromIndex = classes.findIndex(c => c.id === sourceId);
+    const toIndex = classes.findIndex(c => c.id === targetId);
+    if (fromIndex === -1 || toIndex === -1) {
+      return;
+    }
+    const nextOrder = [...classes];
+    const [moved] = nextOrder.splice(fromIndex, 1);
+    nextOrder.splice(toIndex, 0, moved);
+    reorderClasses(nextOrder);
+  };
+
+  const handleDragEnd = () => {
+    setDraggedId(null);
+    setDragOverId(null);
+  };
+
   const getDayOfWeekColor = (day) => {
     const colors = {
       'Monday': 'bg-blue-100 text-blue-800',
@@ -268,7 +341,7 @@ function TrackedClasses() {
           <div>
             <h2 className="text-lg font-semibold text-gray-900">Tracked Classes</h2>
             <p className="text-sm text-gray-500 mt-1">
-              Classes that match these patterns will be automatically signed up based on your settings
+              Drag or use arrows to set priority order — higher classes win when time slots overlap
             </p>
           </div>
           <button
@@ -289,12 +362,22 @@ function TrackedClasses() {
         </div>
       ) : (
         <div className="grid grid-cols-1 gap-4">
-          {[...classes].sort((a, b) => {
-            const dateA = a.next_occurrence ? new Date(a.next_occurrence) : new Date(8640000000000000);
-            const dateB = b.next_occurrence ? new Date(b.next_occurrence) : new Date(8640000000000000);
-            return dateA - dateB;
-          }).map((classItem) => (
-            <div key={classItem.id} className="bg-white rounded-lg shadow hover:shadow-lg transition-shadow p-6">
+          {classes.map((classItem, index) => (
+            <div
+              key={classItem.id}
+              draggable={editingId !== classItem.id && !reordering}
+              onDragStart={(e) => handleDragStart(e, classItem.id)}
+              onDragOver={(e) => handleDragOver(e, classItem.id)}
+              onDrop={(e) => handleDrop(e, classItem.id)}
+              onDragEnd={handleDragEnd}
+              className={`bg-white rounded-lg shadow hover:shadow-lg transition-all p-6 ${
+                draggedId === classItem.id ? 'opacity-50' : ''
+              } ${
+                dragOverId === classItem.id && draggedId !== classItem.id
+                  ? 'ring-2 ring-primary ring-offset-2'
+                  : ''
+              }`}
+            >
               {editingId === classItem.id ? (
                 <div className="space-y-4">
                   <h3 className="text-lg font-semibold text-gray-900">{classItem.service_name}</h3>
@@ -359,25 +442,60 @@ function TrackedClasses() {
                 </div>
               ) : (
                 <>
-                  <div className="flex items-start justify-between mb-4">
-                    <div className="flex-1">
-                      <h3 className="text-lg font-semibold text-gray-900 mb-2">{classItem.service_name}</h3>
-                      <div className="flex flex-wrap gap-2 mb-3">
-                        {classItem.day_of_week && (
-                          <span className={`px-2 py-1 text-xs font-medium rounded ${getDayOfWeekColor(classItem.day_of_week)}`}>
-                            {classItem.day_of_week}
-                          </span>
-                        )}
-                        {classItem.auto_signup === 1 ? (
-                          <span className="px-2 py-1 bg-green-100 text-green-800 text-xs font-medium rounded">
-                            Auto-signup enabled
-                          </span>
-                        ) : (
-                          <span className="px-2 py-1 bg-gray-100 text-gray-600 text-xs font-medium rounded">
-                            Manual only
-                          </span>
-                        )}
+                  <div className="flex items-start justify-between mb-4 gap-3">
+                    <div className="flex items-start gap-3 flex-1">
+                      <div
+                        className="mt-1 text-gray-400 hover:text-gray-600 cursor-grab active:cursor-grabbing"
+                        title="Drag to reorder priority"
+                      >
+                        <GripVertical className="w-5 h-5" />
                       </div>
+                      <div className="flex-1">
+                        <div className="flex flex-wrap items-center gap-2 mb-2">
+                          <span className="px-2 py-0.5 bg-indigo-100 text-indigo-800 text-xs font-semibold rounded">
+                            #{index + 1}
+                          </span>
+                          <h3 className="text-lg font-semibold text-gray-900">{classItem.service_name}</h3>
+                        </div>
+                        <div className="flex flex-wrap gap-2 mb-3">
+                          {classItem.day_of_week && (
+                            <span className={`px-2 py-1 text-xs font-medium rounded ${getDayOfWeekColor(classItem.day_of_week)}`}>
+                              {classItem.day_of_week}
+                            </span>
+                          )}
+                          {classItem.auto_signup === 1 ? (
+                            <span className="px-2 py-1 bg-green-100 text-green-800 text-xs font-medium rounded">
+                              Auto-signup enabled
+                            </span>
+                          ) : (
+                            <span className="px-2 py-1 bg-gray-100 text-gray-600 text-xs font-medium rounded">
+                              Manual only
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                    </div>
+                    <div className="flex items-center space-x-1">
+                      <button
+                        type="button"
+                        onClick={() => moveClass(index, -1)}
+                        disabled={index === 0 || reordering}
+                        className="p-1.5 rounded-lg border border-gray-200 text-gray-600 hover:bg-gray-100 disabled:opacity-30 disabled:cursor-not-allowed"
+                        title="Move up (higher priority)"
+                        aria-label={`Move ${classItem.service_name} up`}
+                      >
+                        <ChevronUp className="w-4 h-4" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => moveClass(index, 1)}
+                        disabled={index === classes.length - 1 || reordering}
+                        className="p-1.5 rounded-lg border border-gray-200 text-gray-600 hover:bg-gray-100 disabled:opacity-30 disabled:cursor-not-allowed"
+                        title="Move down (lower priority)"
+                        aria-label={`Move ${classItem.service_name} down`}
+                      >
+                        <ChevronDown className="w-4 h-4" />
+                      </button>
                     </div>
                   </div>
 

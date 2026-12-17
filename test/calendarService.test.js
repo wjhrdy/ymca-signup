@@ -245,3 +245,47 @@ for (const bookingsFail of [false, true]) {
     }
   });
 }
+
+test('fetchCalendarOccurrences deduplicates location fetch when tracked location is already in preferredLocations', async () => {
+  const future = new Date(Date.now() + 90 * 86400000).toISOString();
+  const occurrence = { id: 1, serviceId: 254, serviceName: 'Dance', startTime: future, isJoined: false };
+  const trackedInPreferred = { id: 17, service_id: 254, location_id: '15', auto_signup: 0 };
+  const fetches = [];
+  const originalLoad = Module._load;
+  Module._load = function(request, parent, isMain) {
+    if (parent?.filename.endsWith('/calendarService.js')) {
+      if (request === '../database') return {
+        getAllTrackedClasses: async () => [trackedInPreferred],
+        getSignupLogs: async () => [],
+        getSkippedOccurrences: async () => []
+      };
+      if (request === '../config') return {
+        getConfig: () => ({ preferredLocations: [15, 24, 25] })
+      };
+      if (request === '../logger') return { warn() {} };
+      if (request === './trackedClassAutoRefreshService') return {
+        maybeAutoRefreshTrackedClass: async (_tracked, classes) => ({
+          matches: classes.filter(cls => cls.serviceId === 254)
+        })
+      };
+      if (request === './classService') return {
+        getClubConfiguration: async () => ({}),
+        effectiveCancelWindowMinutes: () => 0,
+        fetchClasses: async (_session, filters) => {
+          fetches.push(filters);
+          return [occurrence];
+        },
+        getMyBookings: async () => ({ data: [] }),
+        normalizeBookingOccurrence: b => b
+      };
+    }
+    return originalLoad.call(this, request, parent, isMain);
+  };
+  try {
+    await fetchCalendarOccurrences('session');
+  } finally {
+    Module._load = originalLoad;
+  }
+
+  assert.deepEqual(fetches.map(f => f.locationId), [undefined]);
+});

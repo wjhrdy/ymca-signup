@@ -42,8 +42,6 @@ function App() {
   useEffect(() => {
     if (authState.authenticated) {
       fetchStatus();
-      const interval = setInterval(fetchStatus, 30000);
-      return () => clearInterval(interval);
     }
   }, [authState.authenticated]);
 

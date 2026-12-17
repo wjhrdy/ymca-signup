@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import api from '../api';
 import { Calendar, Clock, MapPin, User, Plus, RefreshCw, Search, CheckCircle, UserX, ExternalLink, ListOrdered } from 'lucide-react';
 import Fuse from 'fuse.js';
@@ -18,6 +18,7 @@ function ClassBrowser({ authenticated, onNavigateToTracked }) {
   const [isSearchMode, setIsSearchMode] = useState(false);
   const [hasMore, setHasMore] = useState(true);
   const [offset, setOffset] = useState(0);
+  const searchFetchRequestedRef = useRef(false);
   const [filters, setFilters] = useState({
     startDate: new Date().toISOString().split('T')[0],
     endDate: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString().split('T')[0]
@@ -79,15 +80,37 @@ function ClassBrowser({ authenticated, onNavigateToTracked }) {
         setIsSearchMode(true);
         console.log(`✅ Loaded ${response.data.length} classes for comprehensive search`);
       } else {
+        setIsSearchMode(false);
+        searchFetchRequestedRef.current = false;
         setOffset(50);
         setHasMore(response.data.length > 0);
         console.log(`📊 Initial load: ${response.data.length} classes, hasMore: true`);
       }
     } catch (error) {
+      if (forSearch) {
+        searchFetchRequestedRef.current = false;
+      }
       console.error('Failed to fetch classes:', error);
       toast.error('Failed to fetch classes: ' + (error.response?.data?.error || error.message));
     } finally {
       setLoading(false);
+    }
+  };
+
+  const handleSearchInput = (query) => {
+    setSearchQuery(query);
+    const trimmed = query.trim();
+
+    if (trimmed && !isSearchMode && !searchFetchRequestedRef.current) {
+      searchFetchRequestedRef.current = true;
+      fetchClasses(true);
+    }
+
+    if (!trimmed) {
+      searchFetchRequestedRef.current = false;
+      if (isSearchMode) {
+        setIsSearchMode(false);
+      }
     }
   };
   
@@ -341,7 +364,7 @@ function ClassBrowser({ authenticated, onNavigateToTracked }) {
         <div className="flex items-center justify-between mb-4">
           <h2 className="text-lg font-semibold text-gray-900">Available Classes</h2>
           <button
-            onClick={fetchClasses}
+            onClick={() => fetchClasses(isSearchMode)}
             disabled={loading}
             className="px-4 py-2 bg-primary text-white rounded-lg hover:bg-blue-700 disabled:opacity-50 flex items-center space-x-2"
           >
@@ -365,51 +388,12 @@ function ClassBrowser({ authenticated, onNavigateToTracked }) {
               enterKeyHint="search"
               role="searchbox"
               value={searchQuery}
-              onChange={(e) => {
-                const query = e.target.value;
-                setSearchQuery(query);
-
-                // When user starts typing, fetch full month if not already in search mode
-                if (query.trim() && !isSearchMode) {
-                  fetchClasses(true);
-                }
-                // When user clears search, reset to normal mode on next refresh
-                if (!query.trim() && isSearchMode) {
-                  setIsSearchMode(false);
-                }
-              }}
-              onInput={(e) => {
-                const query = e.currentTarget.value;
-                setSearchQuery(query);
-
-                if (query.trim() && !isSearchMode) {
-                  fetchClasses(true);
-                }
-                if (!query.trim() && isSearchMode) {
-                  setIsSearchMode(false);
-                }
-              }}
-              onSearch={(e) => {
-                const query = e.currentTarget.value;
-                setSearchQuery(query);
-
-                if (query.trim() && !isSearchMode) {
-                  fetchClasses(true);
-                }
-                if (!query.trim() && isSearchMode) {
-                  setIsSearchMode(false);
-                }
-              }}
+              onChange={(e) => handleSearchInput(e.target.value)}
+              onInput={(e) => handleSearchInput(e.currentTarget.value)}
+              onSearch={(e) => handleSearchInput(e.currentTarget.value)}
               onKeyDown={(e) => {
-                if (e.key !== 'Enter') return;
-                const query = e.currentTarget.value;
-                setSearchQuery(query);
-
-                if (query.trim() && !isSearchMode) {
-                  fetchClasses(true);
-                }
-                if (!query.trim() && isSearchMode) {
-                  setIsSearchMode(false);
+                if (e.key === 'Enter') {
+                  handleSearchInput(e.currentTarget.value);
                 }
               }}
               placeholder="Try: 'at downtown', 'with sarah', or 'yoga at downtown with sarah'"

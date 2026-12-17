@@ -648,3 +648,133 @@ test('fetchClasses can retrieve every future page without a date cutoff', async 
   assert.ok(filters.every(filter => filter.filter.some(item => item.by === 'location_id')));
   assert.deepEqual(classes.map(cls => cls.id), [501]);
 });
+
+test('getUserProfile caches profile per session and clears on invalidateCachedSessionState', async () => {
+  let getCalls = 0;
+  const axiosMock = {
+    get: async () => {
+      getCalls += 1;
+      return {
+        data: {
+          data: [
+            { id: 8084, title: 'Willy Hardy', description: 'willy@example.com', image_url: null }
+          ]
+        }
+      };
+    }
+  };
+
+  const classService = loadClassService({
+    axiosMock,
+    loggerMock: createLoggerMock(),
+    configMock: { getConfig: () => ({ waitlistLimit: 5 }) },
+    dbMock: { getClientId: async () => null }
+  });
+
+  const first = await classService.getUserProfile('session-a');
+  const second = await classService.getUserProfile('session-a');
+  assert.equal(first.firstName, 'Willy');
+  assert.equal(second.id, 8084);
+  assert.equal(getCalls, 1);
+
+  classService.invalidateCachedSessionState();
+  await classService.getUserProfile('session-a');
+  assert.equal(getCalls, 2);
+});
+
+test('getCSRFToken and getClubConfiguration share a single landing page fetch', async () => {
+  let htmlGetCalls = 0;
+  const cfg = {
+    time_zone_name: 'US/Eastern',
+    appointment_billing_time: 3,
+    current_club_settings: { enable_late_cancelling: true }
+  };
+  const literal = JSON.stringify(JSON.stringify(cfg));
+  const html =
+    '<html><head><meta name="csrf-token" content="shared-csrf"></head><body>' +
+    '<script>$component("configuration").$klass().$instance()["$configure!"](' + literal + ');</script>' +
+    '</body></html>';
+
+  const axiosMock = {
+    get: async () => {
+      htmlGetCalls += 1;
+      return { data: html };
+    }
+  };
+
+  const classService = loadClassService({
+    axiosMock,
+    loggerMock: createLoggerMock(),
+    configMock: { getConfig: () => ({ waitlistLimit: 5 }) },
+    dbMock: { getClientId: async () => null }
+  });
+
+  const csrf = await classService.getCSRFToken('session-a');
+  const clubConfig = await classService.getClubConfiguration('session-a');
+
+  assert.equal(csrf, 'shared-csrf');
+  assert.equal(clubConfig.enableLateCancelling, true);
+  assert.equal(clubConfig.appointmentBillingTimeHours, 3);
+  assert.equal(htmlGetCalls, 1);
+});
+
+test('normalizeOccurrenceForClient normalizes both camelCase and snake_case occurrences', () => {
+  const classService = loadClassService({
+    axiosMock: {},
+    loggerMock: createLoggerMock(),
+    configMock: { getConfig: () => ({ waitlistLimit: 5 }) },
+    dbMock: {}
+  });
+
+  const now = new Date('2026-06-01T12:00:00Z');
+  const camel = classService.normalizeOccurrenceForClient(
+    {
+      id: 10,
+      serviceId: 254,
+      serviceName: 'Dance',
+      trainerId: 9,
+      trainerName: 'Byron',
+      locationId: 15,
+      locationName: 'Alexander Family YMCA',
+      startTime: '2026-06-02T12:00:00Z',
+      duration: 60,
+      spotsAvailable: 5,
+      spotsTotal: 20,
+      status: 'Scheduled',
+      isJoined: false,
+      isWaited: false,
+      fullGroup: false,
+      waitingListEnabled: true,
+      restrictToBookInAdvanceHours: 48
+    },
+    { isSkipped: true, now, appConfig: { waitlistLimit: 5 } }
+  );
+
+  assert.equal(camel.id, 10);
+  assert.equal(camel.canSignup, true);
+  assert.equal(camel.isSkipped, true);
+
+  const snake = classService.normalizeOccurrenceForClient(
+    {
+      id: 11,
+      service_id: 254,
+      service_title: 'Dance',
+      occurs_at: '2026-06-02T12:00:00Z',
+      duration_in_minutes: 45,
+      service_group_size: 10,
+      attended_clients_count: 10,
+      status: 'Scheduled',
+      is_joined: false,
+      is_waited: false,
+      full_group: true,
+      waiting_list_enabled: true,
+      total_on_waiting_list: 2,
+      restrict_to_book_in_advance_time_in_hours: 48
+    },
+    { isSkipped: false, now, appConfig: { waitlistLimit: 5 } }
+  );
+
+  assert.equal(snake.spotsAvailable, 0);
+  assert.equal(snake.canSignup, false);
+  assert.equal(snake.canJoinWaitlist, true);
+});

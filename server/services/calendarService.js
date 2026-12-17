@@ -32,6 +32,7 @@ async function fetchCalendarOccurrences(sessionCookie) {
   const db = require('../database');
   const classService = require('./classService');
   const logger = require('../logger');
+  const appConfig = require('../config').getConfig();
   const { maybeAutoRefreshTrackedClass } = require('./trackedClassAutoRefreshService');
   const now = Date.now();
   const startDate = new Date(now).toISOString();
@@ -39,7 +40,13 @@ async function fetchCalendarOccurrences(sessionCookie) {
   const allOccurrences = [];
   if (trackedClasses.length) {
     // Include configured locations plus tracked locations outside those preferences.
-    const locationIds = new Set([undefined, ...trackedClasses.map(cls => cls.location_id).filter(Boolean)]);
+    const preferredLocations = (appConfig?.preferredLocations || []).map(String);
+    const extraLocationIds = preferredLocations.length > 0
+      ? trackedClasses
+        .map(cls => cls.location_id)
+        .filter(id => id && !preferredLocations.includes(String(id)))
+      : [];
+    const locationIds = new Set([undefined, ...extraLocationIds]);
     for (const locationId of locationIds) {
       allOccurrences.push(...await classService.fetchClasses(sessionCookie, {
         startDate,

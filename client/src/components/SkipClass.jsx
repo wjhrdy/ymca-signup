@@ -173,7 +173,7 @@ function SkipClass({ occurrenceId, mode = 'skip', onDone }) {
     );
   }
 
-  const isPast = new Date(classData.startTime) < new Date();
+  const isPast = classData.startTime ? new Date(classData.startTime) < new Date() : false;
   const alreadySkipped = !!classData.isSkipped;
   // If the link said "skip" but it's already skipped (or vice versa), defer to
   // the real current state so we always show the useful action.
@@ -209,10 +209,12 @@ function SkipClass({ occurrenceId, mode = 'skip', onDone }) {
         }`}>
           <h3 className="text-lg font-semibold text-gray-900 mb-3">{classData.serviceName}</h3>
           <div className="space-y-2">
-            <div className="flex items-center text-sm text-gray-700">
-              <Calendar className="w-4 h-4 mr-2 text-gray-500" />
-              <span>{formatDate(classData.startTime)}</span>
-            </div>
+            {classData.startTime && (
+              <div className="flex items-center text-sm text-gray-700">
+                <Calendar className="w-4 h-4 mr-2 text-gray-500" />
+                <span>{formatDate(classData.startTime)}</span>
+              </div>
+            )}
             {classData.trainerName && (
               <div className="flex items-center text-sm text-gray-700">
                 <User className="w-4 h-4 mr-2 text-gray-500" />

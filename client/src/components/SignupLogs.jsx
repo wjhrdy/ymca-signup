@@ -15,8 +15,6 @@ function SignupLogs() {
 
   useEffect(() => {
     fetchBookings();
-    const interval = setInterval(fetchBookings, 30000);
-    return () => clearInterval(interval);
   }, []);
 
   const fetchBookings = async () => {
